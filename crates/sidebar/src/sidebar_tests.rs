@@ -2739,6 +2739,12 @@ async fn test_leaving_sidebar_after_previous_focus_target_is_removed(cx: &mut Te
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
     });
+    // Title bar items live in the status bar, so the title bar only renders while it is hidden.
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.status_bar.get_or_insert_default().show = Some(false);
+        });
+    });
     let title_bar = cx.new(TestItem::new);
     let panel = workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_titlebar_item(AnyView::from(title_bar.clone()), window, cx);
@@ -2808,27 +2814,6 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
             tiling: Tiling::default(),
         },
     );
-    let title_bar = cx.new(|cx| {
-        PlatformTitleBar::new("title-bar", cx).with_multi_workspace(multi_workspace.downgrade())
-    });
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.set_titlebar_item(AnyView::from(title_bar), window, cx);
-    });
-    cx.run_until_parked();
-    assert_eq!(
-        window_corners(cx),
-        WindowCorners {
-            top_left: WindowCorner::Rounded,
-            top_right: WindowCorner::Rounded,
-            bottom_left: WindowCorner::Rounded,
-            bottom_right: WindowCorner::Rounded,
-        },
-        "title bar and status bar shown"
-    );
-
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.clear_titlebar_item(window, cx);
-    });
     cx.run_until_parked();
     assert_eq!(
         window_corners(cx),
@@ -2841,10 +2826,32 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
         "title bar hidden"
     );
 
+    // Title bar items live in the status bar, so the title bar only renders while it is hidden.
     cx.update_global::<SettingsStore, _>(|store, cx| {
         store.update_user_settings(cx, |settings| {
             settings.status_bar.get_or_insert_default().show = Some(false);
         });
+    });
+    let title_bar = cx.new(|cx| {
+        PlatformTitleBar::new("title-bar", cx).with_multi_workspace(multi_workspace.downgrade())
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_titlebar_item(AnyView::from(title_bar), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        window_corners(cx),
+        WindowCorners {
+            top_left: WindowCorner::Rounded,
+            top_right: WindowCorner::Rounded,
+            bottom_left: WindowCorner::Square,
+            bottom_right: WindowCorner::Square,
+        },
+        "title bar shown, status bar hidden"
+    );
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.clear_titlebar_item(window, cx);
     });
     cx.run_until_parked();
     assert_eq!(
@@ -2927,6 +2934,12 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
     workspace.update_in(cx, |workspace, window, cx| {
         let item = cx.new(TestItem::new);
         workspace.add_item_to_active_pane(Box::new(item), None, false, window, cx);
+    });
+    // Title bar items live in the status bar, so the title bar only renders while it is hidden.
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.status_bar.get_or_insert_default().show = Some(false);
+        });
     });
     let window_handle = cx.update(|window, _| window.window_handle());
 
