@@ -165,6 +165,7 @@ pub enum HighlightKey {
     ConsoleAnsiHighlight(usize),
     DocumentHighlightRead,
     DocumentHighlightWrite,
+    DocumentLink,
     EditPredictionHighlight,
     Editor,
     HighlightOnYank,
