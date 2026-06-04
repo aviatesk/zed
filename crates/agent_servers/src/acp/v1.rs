@@ -93,6 +93,9 @@ pub struct AcpConnection {
     session_list: Option<Rc<AcpSessionList>>,
     debug_log: AcpDebugLog,
     _settings_subscription: Subscription,
+    lsp_bridge_url: Option<String>,
+    _lsp_bridge: Option<crate::lsp_mcp_bridge::LspMcpBridge>,
+    bridge_result_queue: acp_thread::BridgeResultQueue,
     _runtime: runtime::ClientRuntime,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     _wait_task: Task<()>,
@@ -619,6 +622,8 @@ impl AcpConnection {
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates,
+            project: project.downgrade(),
+            code_action_store: Rc::new(RefCell::new(None)),
         };
         let (mut runtime, shutdown) = runtime::ClientRuntime::new(dispatch_context, cx);
         let dispatch_tx = runtime.sender();
@@ -760,6 +765,26 @@ impl AcpConnection {
             .status
             .is_some()
             .then_some(auth_status);
+
+        // Failure to expose Zed's LSP tools must not prevent the agent from connecting.
+        let bridge_result_queue = acp_thread::new_bridge_result_queue();
+        let (lsp_bridge, lsp_bridge_url) = match cx.update(|cx| {
+            crate::lsp_mcp_bridge::LspMcpBridge::start(
+                dispatch_tx.clone(),
+                bridge_result_queue.clone(),
+                cx,
+            )
+        }) {
+            Ok(bridge) => {
+                let url = bridge.url().to_string();
+                (Some(bridge), Some(url))
+            }
+            Err(error) => {
+                log::warn!("failed to start LSP MCP bridge: {error:#}");
+                (None, None)
+            }
+        };
+
         let result = Self {
             id: agent_id,
             auth_methods,
@@ -777,6 +802,9 @@ impl AcpConnection {
             session_list,
             debug_log,
             _settings_subscription: settings_subscription,
+            lsp_bridge_url,
+            _lsp_bridge: lsp_bridge,
+            bridge_result_queue,
             _runtime: runtime,
             dispatch_tx,
             _wait_task: wait_task,
@@ -828,6 +856,9 @@ impl AcpConnection {
             session_list: None,
             debug_log: AcpDebugLog::default(),
             _settings_subscription: settings_subscription,
+            lsp_bridge_url: None,
+            _lsp_bridge: None,
+            bridge_result_queue: acp_thread::new_bridge_result_queue(),
             _runtime: runtime::ClientRuntime::from_test_tasks(
                 dispatch_tx.clone(),
                 io_task,
@@ -849,10 +880,19 @@ impl AcpConnection {
 
     fn mcp_servers_for_project(&self, project: &Entity<Project>, cx: &App) -> Vec<acp::McpServer> {
         let capabilities = &self.agent_capabilities.mcp_capabilities;
-        mcp_configurations_for_project(project, cx)
+        let mut servers: Vec<acp::McpServer> = mcp_configurations_for_project(project, cx)
             .into_iter()
             .filter_map(|(name, configuration)| mcp_server(name, &configuration, capabilities))
-            .collect()
+            .collect();
+        if let Some(url) = &self.lsp_bridge_url
+            && capabilities.http
+        {
+            servers.push(acp::McpServer::Http(acp::McpServerHttp::new(
+                crate::lsp_mcp_bridge::SERVER_NAME,
+                url.clone(),
+            )));
+        }
+        servers
     }
 
     fn register_session(
@@ -1078,7 +1118,7 @@ impl AcpConnection {
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let thread = cx.new(|cx| {
-            AcpThread::new(
+            let mut thread = AcpThread::new(
                 None,
                 title,
                 Some(work_dirs),
@@ -1088,7 +1128,9 @@ impl AcpConnection {
                 session_id.clone(),
                 watch::Receiver::constant(self.prompt_capabilities()),
                 cx,
-            )
+            );
+            thread.set_bridge_result_queue(self.bridge_result_queue.clone());
+            thread
         });
         let replay =
             replays_history.then(|| Rc::new(RefCell::new(super::SessionReplay::default())));
@@ -1546,7 +1588,7 @@ impl AgentConnection for AcpConnection {
 
             let action_log = cx.new(|_| ActionLog::new(project.clone()));
             let thread: Entity<AcpThread> = cx.new(|cx| {
-                AcpThread::new(
+                let mut thread = AcpThread::new(
                     None,
                     None,
                     Some(work_dirs),
@@ -1557,7 +1599,9 @@ impl AgentConnection for AcpConnection {
                     // ACP doesn't currently support per-session prompt capabilities or changing capabilities dynamically.
                     watch::Receiver::constant(self.prompt_capabilities()),
                     cx,
-                )
+                );
+                thread.set_bridge_result_queue(self.bridge_result_queue.clone());
+                thread
             });
 
             cx.update(|cx| {
@@ -2465,6 +2509,8 @@ pub mod test_support {
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            project: project.downgrade(),
+            code_action_store: Rc::new(RefCell::new(None)),
         };
         let dispatch_task = cx.spawn({
             let mut dispatch_rx = dispatch_rx;
@@ -8170,6 +8216,8 @@ exit 7
             pending_session_updates: None,
             accepts_subagent_updates,
             auth_status: Default::default(),
+            project: project.downgrade(),
+            code_action_store: Rc::new(RefCell::new(None)),
         };
         // `TestAppContext::spawn` hands out an `AsyncApp` by value, whereas the
         // production path uses `Context::spawn` which hands out `&mut AsyncApp`.
@@ -8556,6 +8604,8 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            project: WeakEntity::new_invalid(),
+            code_action_store: Rc::new(RefCell::new(None)),
         };
         let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
         let dispatch_task = cx.spawn(move |mut cx| async move {
@@ -8713,6 +8763,8 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates,
+            project: WeakEntity::new_invalid(),
+            code_action_store: Rc::new(RefCell::new(None)),
         };
         let parent_id = parent_session_id.0.to_string();
 
@@ -8941,6 +8993,8 @@ exit 7
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
+            project: WeakEntity::new_invalid(),
+            code_action_store: Rc::new(RefCell::new(None)),
         };
         let (sender, mut receiver) = mpsc::unbounded::<ForegroundWork>();
         let cleanup = settle_after_disconnect(sender.clone()).boxed().shared();
