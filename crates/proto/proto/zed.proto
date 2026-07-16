@@ -529,7 +529,8 @@ message Envelope {
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
     ResourceApprovalRequest resource_approval_request = 505;
     ResourceApprovalResponse resource_approval_response = 506;
-    LoadMergeBaseDiff load_merge_base_diff = 507; // current max
+    LoadMergeBaseDiff load_merge_base_diff = 507;
+    UnregisterBufferWithLanguageServers unregister_buffer_with_language_servers = 508; // current max
   }
 
   reserved 87 to 88;
