@@ -14638,6 +14638,205 @@ async fn test_rename_that_also_renames_file(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_workspace_edit_validation(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "one.rs": "const ONE: usize = 1;",
+            "two.rs": "const TWO: usize = one::ONE;",
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                rename_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/one.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let uri = |path: &str| Uri::from_file_path(path).unwrap();
+    let text_edit = |path: &str, new_text: &str| {
+        lsp::DocumentChangeOperation::Edit(lsp::TextDocumentEdit {
+            text_document: lsp::OptionalVersionedTextDocumentIdentifier {
+                uri: uri(path),
+                version: None,
+            },
+            edits: vec![lsp::Edit::Plain(lsp::TextEdit::new(
+                lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9)),
+                new_text.to_string(),
+            ))],
+        })
+    };
+    let rename_edit = lsp::WorkspaceEdit {
+        document_changes: Some(DocumentChanges::Operations(vec![
+            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(lsp::CreateFile {
+                uri: uri(path!("/dir/created.rs")),
+                options: None,
+                annotation_id: None,
+            })),
+            text_edit(path!("/dir/one.rs"), "THREE"),
+            text_edit(path!("/dir/two.rs"), "FOUR"),
+            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Rename(lsp::RenameFile {
+                old_uri: uri(path!("/dir/one.rs")),
+                new_uri: uri(path!("/dir/three.rs")),
+                options: None,
+                annotation_id: None,
+            })),
+        ])),
+        ..Default::default()
+    };
+
+    let validated_paths = Rc::new(RefCell::new(Vec::new()));
+    let validator: project::lsp_store::WorkspaceEditValidator = Rc::new({
+        let validated_paths = validated_paths.clone();
+        move |paths: Vec<PathBuf>, _: &mut App| {
+            let refused = paths.iter().any(|path| path.ends_with("two.rs"));
+            validated_paths.borrow_mut().push(paths);
+            if refused {
+                Task::ready(Err(anyhow::anyhow!("two.rs is off limits")))
+            } else {
+                Task::ready(Ok(()))
+            }
+        }
+    });
+    let validation = project
+        .read_with(cx, |project, cx| {
+            project
+                .lsp_store()
+                .read(cx)
+                .validate_workspace_edits(validator)
+        })
+        .expect("a local project validates workspace edits");
+
+    // One refused file stops the whole edit, before any of it is applied, including the
+    // file operations that would otherwise be applied straight to disk.
+    let response = project.update(cx, |project, cx| {
+        project.perform_rename(buffer.clone(), 7, "THREE".to_string(), None, cx)
+    });
+    fake_server
+        .set_request_handler::<lsp::request::Rename, _, _>({
+            let rename_edit = rename_edit.clone();
+            move |_, _| {
+                let rename_edit = rename_edit.clone();
+                async move { Ok(Some(rename_edit)) }
+            }
+        })
+        .next()
+        .await
+        .unwrap();
+    let error = response.await.expect_err("the rename should be refused");
+    assert!(
+        error.is::<project::lsp_store::WorkspaceEditRejected>(),
+        "unexpected error: {error:#}"
+    );
+    assert!(format!("{error:#}").contains("two.rs is off limits"));
+    assert_eq!(
+        validated_paths.borrow().as_slice(),
+        &[vec![
+            PathBuf::from(path!("/dir/created.rs")),
+            PathBuf::from(path!("/dir/one.rs")),
+            PathBuf::from(path!("/dir/two.rs")),
+            PathBuf::from(path!("/dir/one.rs")),
+            PathBuf::from(path!("/dir/three.rs")),
+        ]]
+    );
+    cx.executor().run_until_parked();
+    assert!(fs.load(Path::new(path!("/dir/created.rs"))).await.is_err());
+    assert!(fs.load(Path::new(path!("/dir/three.rs"))).await.is_err());
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/one.rs"))).await.unwrap(),
+        "const ONE: usize = 1;"
+    );
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/two.rs"))).await.unwrap(),
+        "const TWO: usize = one::ONE;"
+    );
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "const ONE: usize = 1;");
+        assert!(!buffer.is_dirty());
+    });
+
+    // An edit the server asks the client to apply is refused the same way, and the server
+    // is told so.
+    let response = fake_server
+        .request::<lsp::request::ApplyWorkspaceEdit>(
+            lsp::ApplyWorkspaceEditParams {
+                label: None,
+                edit: lsp::WorkspaceEdit {
+                    document_changes: Some(DocumentChanges::Operations(vec![text_edit(
+                        path!("/dir/two.rs"),
+                        "FOUR",
+                    )])),
+                    ..Default::default()
+                },
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .unwrap();
+    assert!(!response.applied);
+    assert_eq!(
+        response.failure_reason.as_deref(),
+        Some("two.rs is off limits")
+    );
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/two.rs"))).await.unwrap(),
+        "const TWO: usize = one::ONE;"
+    );
+
+    // Once the validation is dropped, edits are applied as before.
+    drop(validation);
+    let response = fake_server
+        .request::<lsp::request::ApplyWorkspaceEdit>(
+            lsp::ApplyWorkspaceEditParams {
+                label: None,
+                edit: lsp::WorkspaceEdit {
+                    document_changes: Some(DocumentChanges::Operations(vec![text_edit(
+                        path!("/dir/two.rs"),
+                        "FOUR",
+                    )])),
+                    ..Default::default()
+                },
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .unwrap();
+    assert!(response.applied);
+    assert_eq!(validated_paths.borrow().len(), 2);
+    let two = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/two.rs"), cx)
+        })
+        .await
+        .unwrap();
+    two.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "const FOUR: usize = one::ONE;");
+    });
+}
+
+#[gpui::test]
 async fn test_search(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
