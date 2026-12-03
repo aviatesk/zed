@@ -1,11 +1,12 @@
 use crate::AgentTool;
 use crate::tools::TerminalTool;
+pub use agent_permissions::normalize_path;
 use agent_settings::{AgentSettings, CompiledRegex, ToolPermissions, ToolRules};
 use settings::ToolPermissionMode;
 use shell_command_parser::{
     TerminalCommandValidation, extract_commands, validate_terminal_command,
 };
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::LazyLock;
 use util::shell::ShellKind;
 
@@ -475,38 +476,6 @@ pub fn decide_permission_from_settings(
         &settings.tool_permissions,
         ShellKind::system(),
     )
-}
-
-/// Normalizes a path by collapsing `.` and `..` segments without touching the filesystem.
-pub fn normalize_path(raw: &str) -> String {
-    let is_absolute = Path::new(raw).has_root();
-    let mut components: Vec<&str> = Vec::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if components.last() == Some(&"..") {
-                    components.push("..");
-                } else if !components.is_empty() {
-                    components.pop();
-                } else if !is_absolute {
-                    components.push("..");
-                }
-            }
-            Component::Normal(segment) => {
-                if let Some(s) = segment.to_str() {
-                    components.push(s);
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    let joined = components.join("/");
-    if is_absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
 }
 
 /// Decides permission by checking both the raw input path and a simplified/canonicalized

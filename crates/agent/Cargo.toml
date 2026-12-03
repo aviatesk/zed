@@ -23,6 +23,7 @@ action_log.workspace = true
 async-channel.workspace = true
 agent-client-protocol.workspace = true
 agent_lsp.workspace = true
+agent_permissions.workspace = true
 agent_servers.workspace = true
 agent_settings.workspace = true
 agent_skills.workspace = true
