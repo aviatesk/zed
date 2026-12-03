@@ -361,6 +361,69 @@ struct TextDocumentContentBufferState {
     server_id: LanguageServerId,
 }
 
+/// Decides whether a language server's workspace edit may be applied, given the absolute
+/// path of every file the edit would change, create, rename or delete. It runs before any
+/// of the edit is applied.
+pub type WorkspaceEditValidator = Rc<dyn Fn(Vec<PathBuf>, &mut App) -> Task<Result<()>>>;
+
+/// The error that a workspace edit a [`WorkspaceEditValidator`] rejected fails with.
+#[derive(Debug)]
+pub struct WorkspaceEditRejected(pub String);
+
+impl std::fmt::Display for WorkspaceEditRejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceEditRejected {}
+
+#[derive(Default)]
+struct WorkspaceEditValidators {
+    next_id: usize,
+    validators: Vec<(usize, WorkspaceEditValidator)>,
+}
+
+/// Keeps a [`WorkspaceEditValidator`] in effect until it's dropped.
+#[must_use]
+pub struct WorkspaceEditValidation {
+    validators: std::rc::Weak<RefCell<WorkspaceEditValidators>>,
+    id: usize,
+}
+
+impl Drop for WorkspaceEditValidation {
+    fn drop(&mut self) {
+        let Some(validators) = self.validators.upgrade() else {
+            return;
+        };
+        validators
+            .borrow_mut()
+            .validators
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+fn workspace_edit_paths(operations: &[lsp::DocumentChangeOperation]) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for operation in operations {
+        let uris = match operation {
+            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op)) => vec![&op.uri],
+            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Rename(op)) => {
+                vec![&op.old_uri, &op.new_uri]
+            }
+            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Delete(op)) => vec![&op.uri],
+            lsp::DocumentChangeOperation::Edit(op) => vec![&op.text_document.uri],
+        };
+        for uri in uris {
+            let path = uri
+                .to_file_path()
+                .map_err(|()| anyhow!("can't convert URI {} to a path", uri.as_str()))?;
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
 pub struct LocalLspStore {
     weak: WeakEntity<LspStore>,
     pub worktree_store: Entity<WorktreeStore>,
@@ -374,6 +437,7 @@ pub struct LocalLspStore {
     pub language_servers: HashMap<LanguageServerId, LanguageServerState>,
     buffers_being_formatted: HashSet<BufferId>,
     last_workspace_edits_by_language_server: HashMap<LanguageServerId, ProjectTransaction>,
+    workspace_edit_validators: Rc<RefCell<WorkspaceEditValidators>>,
     language_server_watched_paths: HashMap<LanguageServerId, LanguageServerWatchedPaths>,
     watched_manifest_filenames: HashSet<ManifestName>,
     language_server_paths_watched_for_rename:
@@ -4313,6 +4377,29 @@ impl LocalLspStore {
             }));
         }
 
+        let validators = this.read_with(cx, |this, _| {
+            this.as_local()
+                .map(|local| {
+                    local
+                        .workspace_edit_validators
+                        .borrow()
+                        .validators
+                        .iter()
+                        .map(|(_, validator)| validator.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        if !validators.is_empty() {
+            let paths = workspace_edit_paths(&operations)
+                .map_err(|error| anyhow!(WorkspaceEditRejected(format!("{error:#}"))))?;
+            for validator in validators {
+                cx.update(|cx| validator(paths.clone(), cx))
+                    .await
+                    .map_err(|error| anyhow!(WorkspaceEditRejected(format!("{error:#}"))))?;
+            }
+        }
+
         let mut project_transaction = ProjectTransaction::default();
         for operation in operations {
             match operation {
@@ -4903,7 +4990,7 @@ impl LocalLspStore {
         let language_server = this
             .read_with(cx, |this, _| this.language_server_for_id(server_id))
             .context("language server not found")?;
-        let transaction = Self::deserialize_workspace_edit(
+        let transaction = match Self::deserialize_workspace_edit(
             this.clone(),
             params.edit,
             true,
@@ -4911,7 +4998,16 @@ impl LocalLspStore {
             cx,
         )
         .await
-        .log_err();
+        {
+            Err(error) if error.is::<WorkspaceEditRejected>() => {
+                return Ok(lsp::ApplyWorkspaceEditResponse {
+                    applied: false,
+                    failed_change: None,
+                    failure_reason: Some(error.to_string()),
+                });
+            }
+            result => result.log_err(),
+        };
         this.update(cx, |this, cx| {
             if let Some(transaction) = transaction {
                 cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
@@ -5783,6 +5879,26 @@ impl LspStore {
         }
     }
 
+    /// Makes every workspace edit from a language server pass `validator` before any of it
+    /// is applied, for as long as the returned value is kept. That includes edits the user
+    /// asks for meanwhile, since a server's edit can't be traced to the request that caused
+    /// it. Returns `None` for a store that doesn't apply edits itself, which is a remote
+    /// project's.
+    pub fn validate_workspace_edits(
+        &self,
+        validator: WorkspaceEditValidator,
+    ) -> Option<WorkspaceEditValidation> {
+        let local = self.as_local()?;
+        let mut validators = local.workspace_edit_validators.borrow_mut();
+        let id = validators.next_id;
+        validators.next_id += 1;
+        validators.validators.push((id, validator));
+        Some(WorkspaceEditValidation {
+            validators: Rc::downgrade(&local.workspace_edit_validators),
+            id,
+        })
+    }
+
     pub fn has_buffer_uri(&self, buffer_id: BufferId) -> bool {
         self.as_local()
             .is_some_and(|local| local.buffer_uris.contains_key(&buffer_id))
@@ -5844,6 +5960,7 @@ impl LspStore {
                 language_server_ids: Default::default(),
                 language_servers: Default::default(),
                 last_workspace_edits_by_language_server: Default::default(),
+                workspace_edit_validators: Default::default(),
                 language_server_watched_paths: Default::default(),
                 language_server_paths_watched_for_rename: Default::default(),
                 language_server_dynamic_registrations: Default::default(),
