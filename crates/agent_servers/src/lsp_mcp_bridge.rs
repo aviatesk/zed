@@ -33,25 +33,36 @@
 //! * `read_buffer` — read Zed's in-memory buffer (sees unsaved edits).
 //! * `apply_text_edit` — buffer-aware edit, always saved to disk so the
 //!   language server's didSave-driven diagnostics refresh.
+//!
+//! The tools reach only what the agent's own tools could: files in the workspace that
+//! the user doesn't keep from agents (see [`permissions`]). The HTTP server only answers
+//! requests that carry the connection's token.
 
+mod permissions;
+
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use acp_thread::{BridgeResultEntry, BridgeResultQueue, enqueue_bridge_result};
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
+    extract::{Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use collections::HashSet;
 use futures::channel::{mpsc, oneshot};
 use gpui::{App, AppContext as _, AsyncApp, Entity, Task, WeakEntity};
 use gpui_tokio::Tokio;
-use language::Buffer;
+use permissions::{Workspace, WorkspacePath};
 use project::Project;
+use project::lsp_store::{WorkspaceEditValidation, WorkspaceEditValidator};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use text::Point;
@@ -81,6 +92,7 @@ const SERVER_VERSION: &str = "0.1.0";
 /// Dropping the handle aborts the server task and releases the port.
 pub struct LspMcpBridge {
     url: String,
+    token: String,
     _server_task: Task<()>,
 }
 
@@ -90,8 +102,9 @@ pub(crate) enum LspBridgeOffer {
     /// As an MCP server carried over the ACP connection itself.
     Acp,
     /// As an HTTP MCP server on this machine's loopback interface, which only an agent
-    /// running on this machine can reach.
-    Http { url: String },
+    /// running on this machine can reach. The agent must send `token` as a bearer token,
+    /// so that other programs on this machine can't use the server.
+    Http { url: String, token: String },
 }
 
 /// Decides how a connection offers the bridge, starting its HTTP server if that's how.
@@ -117,6 +130,7 @@ pub(crate) fn offer_lsp_bridge(
         Ok(bridge) => {
             let offer = LspBridgeOffer::Http {
                 url: bridge.url().to_string(),
+                token: bridge.token().to_string(),
             };
             (Some(offer), Some(bridge))
         }
@@ -130,6 +144,11 @@ pub(crate) fn offer_lsp_bridge(
 impl LspMcpBridge {
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The bearer token that requests to the server must carry.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// Start a new HTTP MCP server bound to a random localhost port.
@@ -148,17 +167,15 @@ impl LspMcpBridge {
             gpui_tokio::is_initialized(cx),
             "Tokio runtime is not initialized"
         );
-        let listener_task = Tokio::spawn(cx, async move {
-            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await
-        });
-
-        // Block briefly on the bind so we can return the URL synchronously.
-        // The bind itself is cheap; this is not the request-serving loop.
-        let listener = futures::executor::block_on(listener_task)
-            .map_err(|err| anyhow!("tokio join error binding LSP MCP listener: {err}"))?
+        // Binding is cheap and doesn't block, which lets the URL be returned synchronously.
+        let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .context("failed to bind LSP MCP listener")?;
+        listener
+            .set_nonblocking(true)
+            .context("failed to make the LSP MCP listener non-blocking")?;
         let addr = listener.local_addr().context("local_addr")?;
         let url = format!("http://{addr}/");
+        let token = uuid::Uuid::new_v4().simple().to_string();
 
         let state = BridgeState {
             dispatch_tx,
@@ -167,9 +184,20 @@ impl LspMcpBridge {
         let app = Router::new()
             .route("/", post(handle_request))
             .route("/", get(handle_get))
+            .layer(middleware::from_fn_with_state(
+                Arc::<str>::from(authorization_header_value(&token)),
+                require_token,
+            ))
             .with_state(state);
 
         let server_task = Tokio::spawn(cx, async move {
+            let listener = match TcpListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(err) => {
+                    log::warn!("LSP MCP bridge couldn't listen: {err}");
+                    return;
+                }
+            };
             if let Err(err) = axum::serve(listener, app).await {
                 log::warn!("LSP MCP bridge HTTP server exited: {err}");
             }
@@ -180,6 +208,7 @@ impl LspMcpBridge {
 
         Ok(Self {
             url,
+            token,
             _server_task: server_task,
         })
     }
@@ -189,6 +218,41 @@ impl LspMcpBridge {
 struct BridgeState {
     dispatch_tx: mpsc::UnboundedSender<crate::acp::ForegroundWork>,
     result_queue: BridgeResultQueue,
+}
+
+/// The `Authorization` header value an agent must send with each request to the bridge's
+/// HTTP server.
+pub(crate) fn authorization_header_value(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+async fn require_token(
+    State(expected_authorization): State<Arc<str>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .is_some_and(|authorization| {
+            constant_time_eq(authorization.as_bytes(), expected_authorization.as_bytes())
+        });
+    if authorized {
+        next.run(request).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+/// Compares in a time that doesn't depend on where the inputs differ, so that the token
+/// can't be guessed a byte at a time.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0, |difference, (left, right)| difference | (left ^ right))
+            == 0
 }
 
 async fn handle_get() -> impl IntoResponse {
@@ -565,10 +629,10 @@ fn tool_definitions() -> Vec<Value> {
                             buffer state.\n\
                             \n\
                             Path accepts: project-relative (e.g. `crates/agent/src/lib.rs`), \
-                            absolute (e.g. `/etc/hosts`), or tilde-prefixed home paths (e.g. \
-                            `~/.zshrc`). For files outside the project, Zed opens an ephemeral \
-                            single-file buffer just for the read — no long-lived editor tab is \
-                            created.\n\
+                            absolute, or tilde-prefixed home paths, as long as they lead into \
+                            the workspace. Files outside the workspace, and files the user \
+                            keeps private from agents, are refused; use your own tools for \
+                            files outside the workspace.\n\
                             \n\
                             Optionally supply a 1-based [start_line, end_line] range to limit \
                             the returned slice. Omit for the whole file.",
@@ -1052,10 +1116,17 @@ async fn execute_op(
             file_path,
             line,
             symbol_name,
-        } => find_references(project, file_path, line, symbol_name, cx)
-            .await
-            .map(Into::into),
+        } => {
+            let path = readable(&project, &file_path, cx).await?;
+            find_references(project, path.path, line, symbol_name, cx)
+                .await
+                .map(Into::into)
+        }
         LspBridgeOp::Diagnostics { path, min_severity } => {
+            let path = match path.filter(|path| !path.is_empty()) {
+                Some(path) => Some(readable(&project, &path, cx).await?.path),
+                None => None,
+            };
             diagnostics(project, path, min_severity, cx)
                 .await
                 .map(Into::into)
@@ -1065,25 +1136,40 @@ async fn execute_op(
             line,
             symbol_name,
             new_name,
-        } => rename_symbol(project, file_path, line, symbol_name, new_name, cx).await,
+        } => {
+            let path = readable(&project, &file_path, cx).await?;
+            rename_symbol(project, path.path, line, symbol_name, new_name, cx).await
+        }
         LspBridgeOp::ReadBuffer {
             file_path,
             start_line,
             end_line,
-        } => read_buffer(project, file_path, start_line, end_line, cx).await,
+        } => {
+            let path = readable(&project, &file_path, cx).await?;
+            read_buffer(project, path, start_line, end_line, cx).await
+        }
         LspBridgeOp::ApplyTextEdit {
             file_path,
             old_string,
             new_string,
-        } => apply_text_edit(project, file_path, old_string, new_string, cx).await,
-        LspBridgeOp::FormatDocument { file_path } => format_document(project, file_path, cx).await,
+        } => {
+            let path = editable(&project, &file_path, cx).await?;
+            apply_text_edit(project, path, old_string, new_string, cx).await
+        }
+        LspBridgeOp::FormatDocument { file_path } => {
+            let path = editable(&project, &file_path, cx).await?;
+            format_document(project, path.path, cx).await
+        }
         LspBridgeOp::GetCodeActions {
             file_path,
             line,
             symbol_name,
-        } => get_code_actions(project, file_path, line, symbol_name, code_action_store, cx)
-            .await
-            .map(Into::into),
+        } => {
+            let path = readable(&project, &file_path, cx).await?;
+            get_code_actions(project, path.path, line, symbol_name, code_action_store, cx)
+                .await
+                .map(Into::into)
+        }
         LspBridgeOp::ApplyCodeAction { index } => {
             apply_code_action(project, index, code_action_store, cx).await
         }
@@ -1091,9 +1177,12 @@ async fn execute_op(
             file_path,
             line,
             symbol_name,
-        } => hover(project, file_path, line, symbol_name, cx)
-            .await
-            .map(Into::into),
+        } => {
+            let path = readable(&project, &file_path, cx).await?;
+            hover(project, path.path, line, symbol_name, cx)
+                .await
+                .map(Into::into)
+        }
         LspBridgeOp::WorkspaceSymbol { query } => {
             workspace_symbol(project, query, cx).await.map(Into::into)
         }
@@ -1108,6 +1197,83 @@ async fn execute_op(
     }
 }
 
+async fn readable(
+    project: &Entity<Project>,
+    path: &str,
+    cx: &mut AsyncApp,
+) -> Result<WorkspacePath, String> {
+    Workspace::new(project, cx)
+        .await
+        .readable(project, path, cx)
+        .await
+}
+
+async fn editable(
+    project: &Entity<Project>,
+    path: &str,
+    cx: &mut AsyncApp,
+) -> Result<WorkspacePath, String> {
+    Workspace::new(project, cx)
+        .await
+        .editable(project, path, cx)
+        .await
+}
+
+/// Puts the workspace edits that language servers make through the bridge's checks for as
+/// long as it's kept, and remembers why the checks refused one. A server can change files
+/// other than the one a tool names, and applies some of its changes to disk as soon as it
+/// makes them, so the checks have to run before Zed applies them.
+struct EditChecks {
+    _validation: WorkspaceEditValidation,
+    refusal: Rc<RefCell<Option<String>>>,
+}
+
+impl EditChecks {
+    /// Returns `None` in a remote project, whose language servers' edits are applied on
+    /// the remote host, out of the bridge's reach.
+    fn start(project: &Entity<Project>, cx: &mut AsyncApp) -> Option<Self> {
+        let refusal = Rc::new(RefCell::new(None));
+        let validator: WorkspaceEditValidator = Rc::new({
+            let project = project.downgrade();
+            let refusal = refusal.clone();
+            move |abs_paths, cx| {
+                let project = project.clone();
+                let refusal = refusal.clone();
+                cx.spawn(async move |cx| {
+                    let project = project.upgrade().context("project no longer available")?;
+                    let workspace = Workspace::new(&project, cx).await;
+                    if let Err(reason) = workspace.check_edits(&project, &abs_paths, cx).await {
+                        refusal.borrow_mut().replace(reason.clone());
+                        anyhow::bail!(reason);
+                    }
+                    Ok(())
+                })
+            }
+        });
+        let validation = project.read_with(cx, |project, cx| {
+            project
+                .lsp_store()
+                .read(cx)
+                .validate_workspace_edits(validator)
+        })?;
+        Some(Self {
+            _validation: validation,
+            refusal,
+        })
+    }
+
+    fn refusal(&self) -> Option<String> {
+        self.refusal.borrow_mut().take()
+    }
+}
+
+fn unavailable_in_remote_projects(tool: &str) -> String {
+    format!(
+        "{tool} isn't available through the bridge in a remote project: the language server's \
+         changes are applied on the remote host, where Zed can't check them first."
+    )
+}
+
 async fn find_references(
     project: Entity<Project>,
     file_path: String,
@@ -1115,12 +1281,14 @@ async fn find_references(
     symbol_name: String,
     cx: &mut AsyncApp,
 ) -> Result<String, String> {
+    let fs = project.read_with(cx, |project, _| project.fs().clone());
     let lease = agent_lsp::LspBufferLease::default();
-    let result = agent_lsp::find_references(
+    let result = agent_lsp::find_references_with_code_shown(
         project,
         &lease,
         agent_lsp::SymbolLocator::new(file_path, line, symbol_name),
         cx,
+        move |location, cx| permissions::withhold_code(fs.as_ref(), location, cx),
     )
     .await;
     lease.release(cx);
@@ -1147,6 +1315,8 @@ async fn rename_symbol(
     new_name: String,
     cx: &mut AsyncApp,
 ) -> Result<ToolOutput, String> {
+    let checks = EditChecks::start(&project, cx)
+        .ok_or_else(|| unavailable_in_remote_projects("Renaming"))?;
     let lease = agent_lsp::LspBufferLease::default();
     let result = agent_lsp::rename_symbol(
         project,
@@ -1157,6 +1327,11 @@ async fn rename_symbol(
     )
     .await;
     lease.release(cx);
+    if let Some(refusal) = checks.refusal() {
+        return Err(format!(
+            "Zed didn't apply the language server's rename: {refusal}"
+        ));
+    }
     match result? {
         agent_lsp::EditOperationOutput::Text(text) => Ok(ToolOutput::Text(text)),
         agent_lsp::EditOperationOutput::Edited(output) => Ok(build_edit_output(
@@ -1168,12 +1343,14 @@ async fn rename_symbol(
 
 async fn read_buffer(
     project: Entity<Project>,
-    file_path: String,
+    path: WorkspacePath,
     start_line: Option<u32>,
     end_line: Option<u32>,
     cx: &mut AsyncApp,
 ) -> Result<ToolOutput, String> {
-    let buffer = open_buffer(&project, &file_path, cx)
+    let file_path = path.named;
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path.project_path, cx))
         .await
         .map_err(|err| format!("Failed to open '{file_path}': {err}"))?;
 
@@ -1242,7 +1419,7 @@ async fn read_buffer(
 
 async fn apply_text_edit(
     project: Entity<Project>,
-    file_path: String,
+    path: WorkspacePath,
     old_string: String,
     new_string: String,
     cx: &mut AsyncApp,
@@ -1251,14 +1428,9 @@ async fn apply_text_edit(
         return Err("old_string must not be empty".to_string());
     }
 
-    let open_buffer_task = project.update(cx, |project, cx| {
-        let Some(project_path) = project.find_project_path(&file_path, cx) else {
-            return Err(format!("Could not find path '{file_path}' in project"));
-        };
-        Ok(project.open_buffer(project_path, cx))
-    })?;
-
-    let buffer = open_buffer_task
+    let file_path = path.named;
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path.project_path, cx))
         .await
         .map_err(|err| format!("Failed to open '{file_path}': {err}"))?;
 
@@ -1299,10 +1471,17 @@ async fn apply_text_edit(
         buffer.edit([(edit_range, new_string.as_str())], None, cx);
     });
 
+    // Saving can run the user's code actions on format, whose language servers can change
+    // other files.
+    let checks = EditChecks::start(&project, cx);
     let buffers = HashSet::from_iter([buffer.clone()]);
-    project
+    let saved = project
         .update(cx, |project, cx| project.save_buffers(buffers, cx))
-        .await
+        .await;
+    if let Some(refusal) = checks.as_ref().and_then(EditChecks::refusal) {
+        log::warn!("refused a language server's edit while saving `{file_path}`: {refusal}");
+    }
+    saved
         .map_err(|err| format!("Edit applied in-memory but saving `{file_path}` failed: {err}"))?;
 
     let new_full_text = buffer.read_with(cx, |buffer, _cx| buffer.text());
@@ -1329,9 +1508,17 @@ async fn format_document(
     file_path: String,
     cx: &mut AsyncApp,
 ) -> Result<ToolOutput, String> {
+    // Formatting changes only the file being formatted, which has been checked, unless the
+    // user's formatter runs code actions; in a remote project those can't be checked.
+    let checks = EditChecks::start(&project, cx);
     let lease = agent_lsp::LspBufferLease::default();
     let result = agent_lsp::format_document(project, &lease, file_path, cx).await;
     lease.release(cx);
+    if let Some(refusal) = checks.as_ref().and_then(EditChecks::refusal) {
+        return Err(format!(
+            "Zed didn't apply the formatter's changes: {refusal}"
+        ));
+    }
     match result? {
         agent_lsp::EditOperationOutput::Text(text) => Ok(ToolOutput::Text(text)),
         agent_lsp::EditOperationOutput::Edited(output) => Ok(build_edit_output(
@@ -1365,6 +1552,8 @@ async fn apply_code_action(
     code_action_store: std::rc::Rc<std::cell::RefCell<Option<agent_lsp::PendingCodeActions>>>,
     cx: &mut AsyncApp,
 ) -> Result<ToolOutput, String> {
+    let checks = EditChecks::start(&project, cx)
+        .ok_or_else(|| unavailable_in_remote_projects("Applying code actions"))?;
     let pending = code_action_store
         .borrow_mut()
         .take()
@@ -1373,6 +1562,11 @@ async fn apply_code_action(
     let lease = agent_lsp::LspBufferLease::default();
     let result = agent_lsp::apply_code_action(project, &lease, index, pending, cx).await;
     lease.release(cx);
+    if let Some(refusal) = checks.refusal() {
+        return Err(format!(
+            "Zed didn't apply the code action's changes: {refusal}"
+        ));
+    }
     match result? {
         agent_lsp::EditOperationOutput::Text(text) => Ok(ToolOutput::Text(text)),
         agent_lsp::EditOperationOutput::Edited(output) => Ok(build_edit_output(
@@ -1425,56 +1619,88 @@ async fn restart_language_server(
     agent_lsp::restart_language_server(project, name, reason, cx).await
 }
 
-/// Open a buffer for `file_path`, accepting:
-///   * project-relative paths (e.g. `crates/agent/src/lib.rs`)
-///   * absolute paths (e.g. `/etc/hosts`)
-///   * tilde-prefixed home paths (e.g. `~/.zshrc`)
-///
-/// Project-relative paths resolve via `find_project_path` so that the existing
-/// buffer (with any unsaved user edits) is returned when the file is open in
-/// Zed. Absolute / tilde paths fall through to `open_local_buffer`, which
-/// creates an ephemeral single-file worktree if the path is outside every
-/// existing worktree — effectively a buffer-aware disk read.
-async fn open_buffer(
-    project: &Entity<Project>,
-    file_path: &str,
-    cx: &mut AsyncApp,
-) -> anyhow::Result<Entity<Buffer>> {
-    use anyhow::anyhow;
-
-    let expanded = expand_tilde(file_path);
-
-    let task = project.update(cx, |project, cx| {
-        if let Some(project_path) = project.find_project_path(&expanded, cx) {
-            return Ok(project.open_buffer(project_path, cx));
-        }
-        if expanded.is_absolute() {
-            return Ok(project.open_local_buffer(&expanded, cx));
-        }
-        Err(anyhow!(
-            "'{}' is neither a project-relative path nor absolute. Pass an \
-             absolute path or a path beginning with `~/` to read files outside \
-             this project.",
-            file_path
-        ))
-    })?;
-    task.await
-}
-
-fn expand_tilde(file_path: &str) -> std::path::PathBuf {
-    if let Some(rest) = file_path.strip_prefix("~/") {
-        util::paths::home_dir().join(rest)
-    } else if file_path == "~" {
-        util::paths::home_dir().clone()
-    } else {
-        std::path::PathBuf::from(file_path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use std::io::{Read as _, Write as _};
+
+    /// Sends an HTTP request over a real connection and returns the response's status.
+    fn http_status(address: &str, method: &str, authorization: Option<&str>, body: &str) -> u16 {
+        let mut stream = std::net::TcpStream::connect(address).expect("connect to the bridge");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .expect("set read timeout");
+        let mut request = format!(
+            "{method} / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        if let Some(authorization) = authorization {
+            request.push_str(&format!("Authorization: {authorization}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream
+            .write_all(request.as_bytes())
+            .expect("send the request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read the response");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .unwrap_or_else(|| panic!("malformed response: {response:?}"))
+    }
+
+    #[gpui::test]
+    async fn http_requests_without_the_token_are_refused(cx: &mut TestAppContext) {
+        cx.update(gpui_tokio::init);
+        let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded();
+        let bridge = cx
+            .update(|cx| {
+                LspMcpBridge::start(dispatch_tx, acp_thread::new_bridge_result_queue(), cx)
+            })
+            .expect("start the bridge");
+        let address = bridge
+            .url()
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string();
+        let authorization = authorization_header_value(bridge.token());
+        let tool_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lsp_list_language_servers","arguments":{}}}"#;
+
+        for (method, presented, body) in [
+            ("POST", None, tool_call),
+            ("POST", Some("Bearer wrong"), tool_call),
+            ("POST", Some(bridge.token()), tool_call),
+            (
+                "POST",
+                Some(&authorization[..authorization.len() - 1]),
+                tool_call,
+            ),
+            ("GET", None, ""),
+        ] {
+            assert_eq!(
+                http_status(&address, method, presented, body),
+                401,
+                "{method} with {presented:?}"
+            );
+        }
+        assert!(
+            dispatch_rx.try_recv().is_err(),
+            "a refused request must not reach the project"
+        );
+
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        assert_eq!(
+            http_status(&address, "POST", Some(&authorization), initialize),
+            200
+        );
+        assert_eq!(http_status(&address, "GET", Some(&authorization), ""), 200);
+    }
 
     #[gpui::test]
     async fn local_agents_get_the_bridge_over_acp_when_http_is_unavailable(

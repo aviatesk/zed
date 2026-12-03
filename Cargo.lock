@@ -412,6 +412,8 @@ dependencies = [
  "action_log",
  "agent-client-protocol",
  "agent_lsp",
+ "agent_permissions",
+ "agent_settings",
  "anyhow",
  "async-channel 2.5.0",
  "axum 0.7.9",

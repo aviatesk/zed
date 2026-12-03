@@ -743,16 +743,19 @@ impl AcpV2Connection {
                     crate::lsp_mcp_bridge::ACP_SERVER_ID,
                 )));
             }
-            Some(crate::lsp_mcp_bridge::LspBridgeOffer::Http { url })
+            Some(crate::lsp_mcp_bridge::LspBridgeOffer::Http { url, token })
                 if capabilities
                     .mcp
                     .as_ref()
                     .is_some_and(|mcp| mcp.http.is_some()) =>
             {
-                servers.push(acp::McpServer::Http(acp::McpServerHttp::new(
-                    crate::lsp_mcp_bridge::SERVER_NAME,
-                    url.clone(),
-                )));
+                servers.push(acp::McpServer::Http(
+                    acp::McpServerHttp::new(crate::lsp_mcp_bridge::SERVER_NAME, url.clone())
+                        .headers(vec![acp::HttpHeader::new(
+                            "Authorization",
+                            crate::lsp_mcp_bridge::authorization_header_value(token),
+                        )]),
+                ));
             }
             Some(crate::lsp_mcp_bridge::LspBridgeOffer::Http { .. }) | None => {}
         }
@@ -7627,6 +7630,7 @@ done
                 .expect("no session holds the connection yet")
                 .lsp_bridge = Some(crate::lsp_mcp_bridge::LspBridgeOffer::Http {
                 url: bridge_url.clone(),
+                token: "token".to_string(),
             });
             let path_style = harness
                 .project
@@ -7638,10 +7642,10 @@ done
                 })
                 .expect("session context");
             let expected = if http {
-                vec![acp::McpServer::Http(acp::McpServerHttp::new(
-                    "zed-lsp-bridge",
-                    bridge_url.clone(),
-                ))]
+                vec![acp::McpServer::Http(
+                    acp::McpServerHttp::new("zed-lsp-bridge", bridge_url.clone())
+                        .headers(vec![acp::HttpHeader::new("Authorization", "Bearer token")]),
+                )]
             } else {
                 Vec::new()
             };
