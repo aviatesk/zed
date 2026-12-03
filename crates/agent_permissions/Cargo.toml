@@ -1,0 +1,22 @@
+[package]
+name = "agent_permissions"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/agent_permissions.rs"
+doctest = false
+
+[dependencies]
+agent_skills.workspace = true
+anyhow.workspace = true
+fs.workspace = true
+gpui.workspace = true
+paths.workspace = true
+project.workspace = true
+util.workspace = true

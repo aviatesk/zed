@@ -7,6 +7,7 @@ members = [
     "crates/activity_indicator",
     "crates/agent",
     "crates/agent_lsp",
+    "crates/agent_permissions",
     "crates/agent_servers",
     "crates/agent_settings",
     "crates/agent_skills",
@@ -277,6 +278,7 @@ action_log = { path = "crates/action_log" }
 activity_indicator = { path = "crates/activity_indicator" }
 agent = { path = "crates/agent" }
 agent_lsp = { path = "crates/agent_lsp" }
+agent_permissions = { path = "crates/agent_permissions" }
 agent_servers = { path = "crates/agent_servers" }
 agent_settings = { path = "crates/agent_settings" }
 agent_skills = { path = "crates/agent_skills" }
