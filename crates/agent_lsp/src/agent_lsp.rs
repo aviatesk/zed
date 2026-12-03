@@ -289,22 +289,21 @@ impl LocationDisplay {
     }
 }
 
+impl LocationDisplay {
+    /// The location's path and lines, without its code.
+    pub fn location(&self) -> String {
+        if self.start_line == self.end_line {
+            format!("{}#L{}", self.path, self.start_line)
+        } else {
+            format!("{}#L{}-{}", self.path, self.start_line, self.end_line)
+        }
+    }
+}
+
 impl fmt::Display for LocationDisplay {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let truncated_label = if self.truncated { " (truncated)" } else { "" };
-        if self.start_line == self.end_line {
-            writeln!(
-                formatter,
-                "{}#L{}{truncated_label}",
-                self.path, self.start_line
-            )?;
-        } else {
-            writeln!(
-                formatter,
-                "{}#L{}-{}{truncated_label}",
-                self.path, self.start_line, self.end_line
-            )?;
-        }
+        writeln!(formatter, "{}{truncated_label}", self.location())?;
         writeln!(formatter, "```")?;
         writeln!(formatter, "{}", self.snippet)?;
         write!(formatter, "```")
@@ -562,6 +561,18 @@ pub async fn find_references(
     symbol: SymbolLocator,
     cx: &mut AsyncApp,
 ) -> Result<String, String> {
+    find_references_with_code_shown(project, lease, symbol, cx, |_, _| None).await
+}
+
+/// Like [`find_references`], but lists a reference by its location alone when
+/// `withhold_code` gives a reason not to show its code.
+pub async fn find_references_with_code_shown(
+    project: Entity<Project>,
+    lease: &LspBufferLease,
+    symbol: SymbolLocator,
+    cx: &mut AsyncApp,
+    withhold_code: impl Fn(&Location, &App) -> Option<&'static str>,
+) -> Result<String, String> {
     let resolved = symbol.resolve(&project, lease, cx).await?;
 
     if !buffer_has_running_language_server(&project, &resolved.buffer, cx) {
@@ -598,9 +609,13 @@ pub async fn find_references(
         symbol.symbol_name
     );
     for location in &references {
-        let display = location
-            .buffer
-            .read_with(cx, |_, cx| LocationDisplay::from_location(location, cx));
+        let display = location.buffer.read_with(cx, |_, cx| {
+            let display = LocationDisplay::from_location(location, cx);
+            match withhold_code(location, cx) {
+                Some(reason) => format!("{} (code not shown: {reason})", display.location()),
+                None => display.to_string(),
+            }
+        });
         let _ = write!(output, "\n## {display}\n");
     }
 

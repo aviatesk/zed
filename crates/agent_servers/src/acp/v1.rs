@@ -10656,8 +10656,13 @@ fn lsp_bridge_mcp_server(offer: &crate::lsp_mcp_bridge::LspBridgeOffer) -> acp::
             crate::lsp_mcp_bridge::SERVER_NAME,
             crate::lsp_mcp_bridge::ACP_SERVER_ID,
         )),
-        crate::lsp_mcp_bridge::LspBridgeOffer::Http { url } => acp::McpServer::Http(
-            acp::McpServerHttp::new(crate::lsp_mcp_bridge::SERVER_NAME, url.clone()),
+        crate::lsp_mcp_bridge::LspBridgeOffer::Http { url, token } => acp::McpServer::Http(
+            acp::McpServerHttp::new(crate::lsp_mcp_bridge::SERVER_NAME, url.clone()).headers(
+                vec![acp::HttpHeader::new(
+                    "Authorization",
+                    crate::lsp_mcp_bridge::authorization_header_value(token),
+                )],
+            ),
         ),
     }
 }
