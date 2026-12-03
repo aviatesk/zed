@@ -10648,11 +10648,15 @@ fn mcp_servers_for_project(
                 crate::lsp_mcp_bridge::ACP_SERVER_ID,
             )));
         }
-        Some(crate::lsp_mcp_bridge::LspBridgeOffer::Http { url }) => {
-            servers.push(acp::McpServer::Http(acp::McpServerHttp::new(
-                crate::lsp_mcp_bridge::SERVER_NAME,
-                url.clone(),
-            )));
+        Some(crate::lsp_mcp_bridge::LspBridgeOffer::Http { url, token }) => {
+            servers.push(acp::McpServer::Http(
+                acp::McpServerHttp::new(crate::lsp_mcp_bridge::SERVER_NAME, url.clone()).headers(
+                    vec![acp::HttpHeader::new(
+                        "Authorization",
+                        crate::lsp_mcp_bridge::authorization_header_value(token),
+                    )],
+                ),
+            ));
         }
         None => {}
     }
