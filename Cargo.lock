@@ -251,6 +251,7 @@ dependencies = [
  "action_log",
  "agent-client-protocol",
  "agent_lsp",
+ "agent_permissions",
  "agent_servers",
  "agent_settings",
  "agent_skills",
@@ -387,6 +388,19 @@ dependencies = [
  "project",
  "serde",
  "text",
+ "util",
+]
+
+[[package]]
+name = "agent_permissions"
+version = "0.1.0"
+dependencies = [
+ "agent_skills",
+ "anyhow",
+ "fs",
+ "gpui",
+ "paths",
+ "project",
  "util",
 ]
 
