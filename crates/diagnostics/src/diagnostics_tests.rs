@@ -9,6 +9,7 @@ use editor::{
         editor_test_context::EditorTestContext,
     },
 };
+use futures_lite::StreamExt as _;
 use gpui::{TestAppContext, VisualTestContext};
 use indoc::indoc;
 use language::{BufferId, Diagnostic, DiagnosticEntryRef, DiagnosticSourceKind, Rope};
@@ -25,6 +26,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Mutex,
 };
 use unindent::Unindent as _;
 use util::{RandomCharIter, path, post_inc, rel_path::rel_path};
@@ -2555,4 +2557,158 @@ fn random_lsp_diagnostic(
         data: None,
         ..Default::default()
     }
+}
+
+// A server can push the diagnostics of closed documents and serve those of open ones through
+// pulls only, so they are briefly missing when a document is opened. The view opening it must
+// not take that for the diagnostics going away, or it would close the document by dropping
+// its excerpts, get the diagnostics pushed again, reopen it, and so on.
+#[gpui::test]
+async fn test_diagnostics_view_keeps_diagnostics_handed_over_to_pull(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/test"),
+        json!({
+            "main.rs": "fn main() {}\n",
+            "other.rs": "fn other() {\n    let unused = 1;\n}\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(language::rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        language::FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                diagnostic_provider: Some(lsp::DiagnosticServerCapabilities::Options(
+                    lsp::DiagnosticOptions {
+                        identifier: None,
+                        inter_file_dependencies: true,
+                        workspace_diagnostics: false,
+                        work_done_progress_options: Default::default(),
+                    },
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+
+    // Starts the server while `other.rs` stays closed in it.
+    let (_main_buffer, _main_lsp_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/test/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+
+    let other_uri = lsp::Uri::from_file_path(path!("/test/other.rs")).unwrap();
+    let diagnostic = lsp::Diagnostic {
+        range: lsp::Range::new(lsp::Position::new(1, 8), lsp::Position::new(1, 14)),
+        severity: Some(lsp::DiagnosticSeverity::WARNING),
+        message: lsp::DiagnosticMessage::from("unused variable"),
+        ..Default::default()
+    };
+    let server_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let publish = fake_server.notification_sender::<lsp::notification::PublishDiagnostics>();
+    fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+        let server_events = server_events.clone();
+        let publish = publish.clone();
+        let other_uri = other_uri.clone();
+        move |params, _| {
+            if params.text_document.uri == other_uri {
+                server_events.lock().unwrap().push("didOpen");
+                publish(lsp::PublishDiagnosticsParams {
+                    uri: other_uri.clone(),
+                    diagnostics: Vec::new(),
+                    version: None,
+                });
+            }
+        }
+    });
+    fake_server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+        let server_events = server_events.clone();
+        let other_uri = other_uri.clone();
+        let diagnostic = diagnostic.clone();
+        move |params, _| {
+            if params.text_document.uri == other_uri {
+                server_events.lock().unwrap().push("didClose");
+                publish(lsp::PublishDiagnosticsParams {
+                    uri: other_uri.clone(),
+                    diagnostics: vec![diagnostic.clone()],
+                    version: None,
+                });
+            }
+        }
+    });
+    let pull_latency = DIAGNOSTICS_UPDATE_DEBOUNCE * 4;
+    fake_server.set_request_handler::<lsp::request::DocumentDiagnosticRequest, _, _>({
+        let server_events = server_events.clone();
+        let other_uri = other_uri.clone();
+        let diagnostic = diagnostic.clone();
+        move |params, cx| {
+            let items = if params.text_document.uri == other_uri {
+                server_events.lock().unwrap().push("pull");
+                vec![diagnostic.clone()]
+            } else {
+                Vec::new()
+            };
+            async move {
+                cx.background_executor().timer(pull_latency).await;
+                Ok(lsp::DocumentDiagnosticReportResult::Report(
+                    lsp::DocumentDiagnosticReport::Full(lsp::RelatedFullDocumentDiagnosticReport {
+                        related_documents: None,
+                        full_document_diagnostic_report: lsp::FullDocumentDiagnosticReport {
+                            result_id: None,
+                            items,
+                        },
+                    }),
+                ))
+            }
+        }
+    });
+    fake_server.notify::<lsp::notification::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
+        uri: other_uri,
+        diagnostics: vec![diagnostic],
+        version: None,
+    });
+    cx.run_until_parked();
+
+    let diagnostics = window.build_entity(cx, |window, cx| {
+        ProjectDiagnosticsEditor::new(true, project.clone(), workspace.downgrade(), window, cx)
+    });
+    let editor = diagnostics.update(cx, |diagnostics, _| diagnostics.editor.clone());
+    let expected_content = indoc::indoc! {
+        "§ other.rs
+         § -----
+         fn other() {
+             let unused = 1; § unused variable
+         }"
+    };
+    cx.executor()
+        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.run_until_parked();
+    pretty_assertions::assert_eq!(editor_content_with_blocks(&editor, cx), expected_content);
+
+    for _ in 0..20 {
+        cx.executor().advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE / 2);
+        cx.run_until_parked();
+        pretty_assertions::assert_eq!(editor_content_with_blocks(&editor, cx), expected_content);
+    }
+    assert_eq!(*server_events.lock().unwrap(), ["didOpen", "pull"]);
+    assert_eq!(
+        project.read_with(cx, |project, cx| project
+            .diagnostic_summary(false, cx)
+            .warning_count),
+        1
+    );
 }

@@ -366,6 +366,29 @@ impl ProjectDiagnosticsEditor {
                     .await
                     .log_err()
                 {
+                    // The diagnostics of a buffer the editor has just opened in a language
+                    // server may be missing until the pull that follows. Dropping its excerpts
+                    // meanwhile would close the document, which may get them pushed again, so
+                    // the view would reopen it and lose them once more, endlessly.
+                    let pending_pull = this.read_with(cx, |this, cx| {
+                        this.editor
+                            .read(cx)
+                            .pending_diagnostics_pull(buffer.read(cx).remote_id())
+                    })?;
+                    if let Some(pending_pull) = pending_pull {
+                        this.update_in(cx, |_, window, cx| {
+                            cx.spawn_in(window, async move |this, cx| {
+                                pending_pull.await;
+                                this.update_in(cx, |this, window, cx| {
+                                    this.paths_to_update.insert(path);
+                                    this.update_stale_excerpts(window, cx);
+                                })
+                                .log_err();
+                            })
+                            .detach();
+                        })?;
+                        continue;
+                    }
                     this.update_in(cx, |this, window, cx| {
                         let focused = this.editor.focus_handle(cx).contains_focused(window, cx)
                             || this.focus_handle.contains_focused(window, cx);
