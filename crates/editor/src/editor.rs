@@ -2171,6 +2171,7 @@ impl Editor {
                             editor.refresh_runnables(Some(buffer_id), window, cx);
                             editor.invalidate_semantic_tokens(Some(buffer_id));
                             editor.update_lsp_data(Some(buffer_id), window, cx);
+                            editor.pull_diagnostics_for_opened_buffer(buffer_id, cx);
                             editor.refresh_inlay_hints(
                                 InlayHintRefreshReason::LanguageServerRegistered,
                                 cx,

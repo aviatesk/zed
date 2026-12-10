@@ -577,9 +577,64 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<()> {
         // `ActiveDiagnostic::All` is a special mode where editor's diagnostics are managed by the external view,
-        // skip any LSP updates for it.
+        // skip any LSP updates for it (but see `Self::pull_diagnostics_for_opened_buffer`).
+        if self.active_diagnostics == ActiveDiagnostic::All {
+            return None;
+        }
+        let buffer = self.buffer().read(cx).buffer(buffer_id)?;
+        let pull = self.diagnostics_pull(buffer_id, true, cx)?;
+        self.spawn_lsp_data_tasks(
+            LspDataKind::PullDiagnostics,
+            Some(buffer_id),
+            vec![buffer],
+            cx,
+            pull,
+        );
+        Some(())
+    }
 
-        if self.active_diagnostics == ActiveDiagnostic::All || !self.diagnostics_enabled() {
+    /// The external view of [`ActiveDiagnostic::All`] builds its excerpts from the project
+    /// diagnostics, so its editor must not pull on excerpt changes, which regresses infinitely.
+    /// It still opens the buffers it shows in language servers, though, and a server may stop
+    /// pushing the diagnostics of a document once it is open, expecting a pull instead. Without
+    /// one, those diagnostics vanish from the view together with the buffer's excerpts, whose
+    /// removal closes the document and gets them pushed again, over and over.
+    pub(super) fn pull_diagnostics_for_opened_buffer(
+        &mut self,
+        buffer_id: BufferId,
+        cx: &mut Context<Self>,
+    ) -> Option<()> {
+        if self.active_diagnostics != ActiveDiagnostic::All {
+            return None;
+        }
+        let buffer = self.buffer().read(cx).buffer(buffer_id)?;
+        // Opening a document changes no other document, unlike an edit.
+        let pull = self.diagnostics_pull(buffer_id, false, cx)?;
+        // Kept even when the buffer is offscreen, for the view to wait for it.
+        let task = pull(buffer, cx).shared();
+        self.insert_lsp_data_task(LspDataKind::PullDiagnostics, buffer_id, task);
+        Some(())
+    }
+
+    /// The diagnostics pull of the buffer in flight, if any. The external view of
+    /// [`ActiveDiagnostic::All`] waits for it before using the buffer's diagnostics, which are
+    /// incomplete between the opening of the document and the pull (see
+    /// [`Self::pull_diagnostics_for_opened_buffer`]).
+    pub fn pending_diagnostics_pull(&self, buffer_id: BufferId) -> Option<Shared<Task<()>>> {
+        self.lsp_data_tasks
+            .get(&buffer_id)?
+            .get(&LspDataKind::PullDiagnostics)
+            .filter(|pull| pull.peek().is_none())
+            .cloned()
+    }
+
+    fn diagnostics_pull(
+        &self,
+        buffer_id: BufferId,
+        refresh_dependent_buffers: bool,
+        cx: &App,
+    ) -> Option<impl Fn(Entity<Buffer>, &mut Context<Self>) -> Task<()> + use<>> {
+        if !self.diagnostics_enabled() {
             return None;
         }
         let pull_diagnostics_settings = ProjectSettings::get_global(cx)
@@ -590,24 +645,18 @@ impl Editor {
         }
         let debounce = Duration::from_millis(pull_diagnostics_settings.debounce_ms);
         let project = self.project()?.downgrade();
-        let buffer = self.buffer().read(cx).buffer(buffer_id)?;
-
-        self.spawn_lsp_data_tasks(
-            LspDataKind::PullDiagnostics,
-            Some(buffer_id),
-            vec![buffer],
-            cx,
-            |buffer, cx| {
-                let project = project.clone();
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(debounce).await;
-                    if let Ok(task) = project.update(cx, |project, cx| {
-                        project.lsp_store().update(cx, |lsp_store, cx| {
-                            lsp_store.pull_diagnostics_for_buffer(buffer, cx)
-                        })
-                    }) {
-                        task.await.log_err();
-                    }
+        Some(move |buffer: Entity<Buffer>, cx: &mut Context<Self>| {
+            let project = project.clone();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(debounce).await;
+                if let Ok(task) = project.update(cx, |project, cx| {
+                    project.lsp_store().update(cx, |lsp_store, cx| {
+                        lsp_store.pull_diagnostics_for_buffer(buffer, cx)
+                    })
+                }) {
+                    task.await.log_err();
+                }
+                if refresh_dependent_buffers {
                     project
                         .update(cx, |project, cx| {
                             project.lsp_store().update(cx, |lsp_store, cx| {
@@ -615,11 +664,9 @@ impl Editor {
                             })
                         })
                         .log_err();
-                })
-            },
-        );
-
-        Some(())
+                }
+            })
+        })
     }
 
     pub(super) fn update_diagnostics_state(
