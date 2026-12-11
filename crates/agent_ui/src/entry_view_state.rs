@@ -67,6 +67,7 @@ pub struct EntryViewState {
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
+    pub(crate) tool_call_display: crate::tool_call_display::ToolCallDisplayState,
 }
 
 impl EntryViewState {
@@ -90,6 +91,7 @@ impl EntryViewState {
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
+            tool_call_display: Default::default(),
         }
     }
 
@@ -102,6 +104,11 @@ impl EntryViewState {
     }
 
     pub(crate) fn expand_tool_call(&mut self, tool_call_id: acp_v2::ToolCallId) {
+        // Keeps `expand_edit_card` and `expand_terminal_card` from overriding
+        // the `tool_call_display` setting when a diff or terminal shows up.
+        if self.tool_call_display.controls(&tool_call_id) {
+            return;
+        }
         self.expanded_tool_calls.insert(tool_call_id);
     }
 
@@ -110,6 +117,12 @@ impl EntryViewState {
     }
 
     pub(crate) fn toggle_tool_call_expansion(&mut self, tool_call_id: &acp_v2::ToolCallId) {
+        if self
+            .tool_call_display
+            .handle_toggle(tool_call_id, &self.expanded_tool_calls)
+        {
+            return;
+        }
         if !self.expanded_tool_calls.remove(tool_call_id) {
             self.expanded_tool_calls.insert(tool_call_id.clone());
         }
@@ -381,6 +394,12 @@ impl EntryViewState {
                 }
             }
             AgentThreadEntry::ToolCall(tool_call) => {
+                self.tool_call_display.sync(
+                    tool_call,
+                    matches!(tool_call_sync, ToolCallSync::Live),
+                    &mut self.expanded_tool_calls,
+                    cx,
+                );
                 let id = tool_call.id.clone();
                 let materialize_content =
                     materialize_tool_calls || self.is_tool_call_content_visible(tool_call);

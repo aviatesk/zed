@@ -380,6 +380,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: auto
     pub thinking_display: Option<ThinkingBlockDisplay>,
+    /// How each kind of tool call card should be displayed by default in the agent panel.
+    /// Kinds left unset keep their behavior from `expand_edit_card` and `expand_terminal_card`.
+    ///
+    /// Default: {}
+    pub tool_call_display: Option<crate::ToolCallDisplaySettingsContent>,
     /// Whether clicking the stop button on a running terminal tool should also cancel the agent's generation.
     /// Note that this only applies to the stop button, not to ctrl+c inside the terminal.
     ///
