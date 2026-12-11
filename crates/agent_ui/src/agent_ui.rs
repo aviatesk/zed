@@ -33,6 +33,7 @@ pub mod thread_metadata_store;
 pub mod thread_worktree_archive;
 
 pub mod threads_archive_view;
+mod tool_call_display;
 mod ui;
 mod unicode_confusables;
 

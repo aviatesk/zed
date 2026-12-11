@@ -1,5 +1,6 @@
 mod action;
 mod agent;
+mod agent_tool_call_display;
 mod editor;
 mod extension;
 mod fallible_options;
@@ -15,6 +16,7 @@ mod workspace;
 
 pub use action::{ActionName, ActionWithArguments, CommandAliasTarget};
 pub use agent::*;
+pub use agent_tool_call_display::*;
 use anyhow::Context;
 pub use editor::*;
 pub use extension::*;

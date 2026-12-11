@@ -10145,7 +10145,13 @@ impl ThreadView {
                             window.dispatch_action(NewThread.boxed_clone(), cx);
                             cx.stop_propagation();
                         }))
-                        .child(element),
+                        .child(crate::tool_call_display::constrain_preview_content(
+                            ("tool-call-preview", terminal.entity_id()),
+                            element,
+                            tool_call,
+                            self.entry_view_state.read(cx),
+                            cx.theme().colors().terminal_background,
+                        )),
                 )
         });
 
@@ -10852,7 +10858,19 @@ impl ThreadView {
                     )
                 }
             })
-            .children(tool_output_display);
+            .children(tool_output_display.map(|content| {
+                crate::tool_call_display::constrain_preview_content(
+                    ("tool-call-preview", entry_ix),
+                    content,
+                    tool_call,
+                    self.entry_view_state.read(cx),
+                    if use_card_layout {
+                        cx.theme().colors().editor_background
+                    } else {
+                        cx.theme().colors().panel_background
+                    },
+                )
+            }));
 
         v_flex()
             .map(|this| {
