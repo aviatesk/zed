@@ -64,6 +64,13 @@ pub enum MentionUri {
     TerminalSelection {
         line_count: u32,
     },
+    /// Part of an agent's response, quoted in a prompt. Agents may receive the
+    /// quoted text apart from the place it is mentioned at, with only the URI
+    /// tying the two together, so `id` keeps the URIs of quotes distinct.
+    ResponseSelection {
+        id: String,
+        line_count: u32,
+    },
     GitDiff {
         base_ref: String,
     },
@@ -233,6 +240,12 @@ impl MentionUri {
                         .parse::<u32>()
                         .unwrap_or(0);
                     Ok(Self::TerminalSelection { line_count })
+                } else if path.starts_with("/agent/response-selection") {
+                    let id = query_param(&url, "id").context("Missing response selection id")?;
+                    let line_count = query_param(&url, "lines")
+                        .and_then(|lines| lines.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    Ok(Self::ResponseSelection { id, line_count })
                 } else if path.starts_with("/agent/git-diff") {
                     let base_ref =
                         single_query_param(&url, "base")?.unwrap_or_else(|| "main".to_string());
@@ -328,6 +341,7 @@ impl MentionUri {
             | MentionUri::Diagnostics { .. }
             | MentionUri::Fetch { .. }
             | MentionUri::TerminalSelection { .. }
+            | MentionUri::ResponseSelection { .. }
             | MentionUri::GitDiff { .. }
             | MentionUri::MergeConflict { .. } => None,
         }
@@ -350,6 +364,13 @@ impl MentionUri {
                     "Terminal (1 line)".to_string()
                 } else {
                     format!("Terminal ({} lines)", line_count)
+                }
+            }
+            MentionUri::ResponseSelection { line_count, .. } => {
+                if *line_count == 1 {
+                    "Response (1 line)".to_string()
+                } else {
+                    format!("Response ({} lines)", line_count)
                 }
             }
             MentionUri::GitDiff { base_ref } => format!("Branch Diff ({})", base_ref),
@@ -447,6 +468,7 @@ impl MentionUri {
             MentionUri::Rule { .. } => IconName::Reader.path().into(),
             MentionUri::Diagnostics { .. } => IconName::Warning.path().into(),
             MentionUri::TerminalSelection { .. } => IconName::Terminal.path().into(),
+            MentionUri::ResponseSelection { .. } => IconName::Quote.path().into(),
             MentionUri::Selection { .. } => IconName::Reader.path().into(),
             MentionUri::Fetch { .. } => IconName::ToolWeb.path().into(),
             MentionUri::GitDiff { .. } => IconName::GitBranch.path().into(),
@@ -557,6 +579,13 @@ impl MentionUri {
             MentionUri::TerminalSelection { line_count } => {
                 let mut url = Url::parse("zed:///agent/terminal-selection").unwrap();
                 url.query_pairs_mut()
+                    .append_pair("lines", &line_count.to_string());
+                url
+            }
+            MentionUri::ResponseSelection { id, line_count } => {
+                let mut url = Url::parse("zed:///agent/response-selection").unwrap();
+                url.query_pairs_mut()
+                    .append_pair("id", id)
                     .append_pair("lines", &line_count.to_string());
                 url
             }
@@ -1728,6 +1757,27 @@ mod tests {
         let single_line_uri = "zed:///agent/terminal-selection?lines=1";
         let parsed_single = MentionUri::parse(single_line_uri, PathStyle::local()).unwrap();
         assert_eq!(parsed_single.name(), "Terminal (1 line)");
+    }
+
+    #[test]
+    fn test_parse_response_selection_uri() {
+        let response_uri = "zed:///agent/response-selection?id=1a2b3c4d&lines=3";
+        let parsed = MentionUri::parse(response_uri, PathStyle::local()).unwrap();
+        assert_eq!(
+            parsed,
+            MentionUri::ResponseSelection {
+                id: "1a2b3c4d".into(),
+                line_count: 3,
+            }
+        );
+        assert_eq!(parsed.to_uri().to_string(), response_uri);
+        assert_eq!(parsed.name(), "Response (3 lines)");
+
+        MentionUri::parse(
+            "zed:///agent/response-selection?lines=3",
+            PathStyle::local(),
+        )
+        .expect_err("quotes can't be told apart without an id");
     }
 
     #[test]

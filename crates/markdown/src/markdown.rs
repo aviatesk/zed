@@ -1140,6 +1140,15 @@ impl Markdown {
         self.source.get(self.selection.start..self.selection.end)
     }
 
+    /// Returns the selected markdown, rebalanced via
+    /// [`ParsedMarkdown::rebalanced_markdown_for_selection`].
+    pub fn selected_markdown(&self) -> Option<String> {
+        self.has_selection().then(|| {
+            self.parsed_markdown
+                .rebalanced_markdown_for_selection(self.selection.start..self.selection.end)
+        })
+    }
+
     pub fn set_search_highlights(
         &mut self,
         highlights: Vec<Range<usize>>,
@@ -3645,6 +3654,9 @@ impl Element for MarkdownElement {
     ) {
         let mut context = KeyContext::default();
         context.add("Markdown");
+        if self.markdown.read(cx).has_selection() {
+            context.add("selection");
+        }
         window.set_key_context(context);
 
         let markdown_focus_handle = self.markdown.read(cx).focus_handle.clone();

@@ -1,5 +1,6 @@
 use crate::DEFAULT_THREAD_TITLE;
 use crate::SendImmediately;
+use crate::conversation_view::response_quote;
 use crate::{
     ChatWithFollow,
     completion_provider::{
@@ -786,7 +787,6 @@ impl MessageEditor {
             .all(char::is_whitespace)
     }
 
-    #[cfg(test)]
     pub fn mention_set(&self) -> &Entity<MentionSet> {
         &self.mention_set
     }
@@ -1304,6 +1304,15 @@ impl MessageEditor {
                 }
 
                 if !all_mentions.is_empty() {
+                    let all_mentions = response_quote::insert_pasted_quotes(
+                        clipboard,
+                        all_mentions,
+                        &self.editor,
+                        &self.mention_set,
+                        &self.workspace,
+                        window,
+                        cx,
+                    );
                     let supports_images = self.session_capabilities.read().supports_images();
                     let http_client = workspace.read(cx).client().http_client();
 
@@ -1366,13 +1375,19 @@ impl MessageEditor {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((text, _)) = self.serialize_selection_with_mentions(false, cx) else {
+        let Some(text) = self
+            .serialize_selection_with_mentions(false, cx)
+            .map(|(text, _)| text)
+            .or_else(|| {
+                response_quote::copy_lines_with_quotes(&self.editor, &self.mention_set, cx)
+            })
+        else {
             cx.propagate();
             return;
         };
 
         cx.stop_propagation();
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_to_clipboard(response_quote::clipboard_item(text, &self.mention_set, cx));
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -1382,6 +1397,7 @@ impl MessageEditor {
         };
 
         cx.stop_propagation();
+        let clipboard_item = response_quote::clipboard_item(text, &self.mention_set, cx);
         self.editor.update(cx, |editor, cx| {
             editor.transact(window, cx, |editor, window, cx| {
                 editor.change_selections(Default::default(), window, cx, |selections| {
@@ -1390,7 +1406,7 @@ impl MessageEditor {
                 editor.insert("", window, cx);
             });
         });
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_to_clipboard(clipboard_item);
     }
 
     fn paste_raw(&mut self, _: &PasteRaw, window: &mut Window, cx: &mut Context<Self>) {
@@ -1915,12 +1931,13 @@ impl MessageEditor {
             let adjusted_start = insertion_start + range.start;
             let anchor = snapshot.anchor_before(MultiBufferOffset(adjusted_start));
             let image_preview = image_preview_task_for_mention(&mention);
+            let (label, tooltip) = response_quote::label_and_tooltip(&mention_uri, &mention);
             let Some((crease_id, tx, crease_entity)) = insert_crease_for_mention(
                 snapshot.anchor_to_buffer_anchor(anchor).unwrap().0,
                 range.end - range.start,
-                mention_uri.name().into(),
+                label,
                 mention_uri.icon_path(cx),
-                mention_uri.tooltip_text(),
+                tooltip,
                 Some(mention_uri.clone()),
                 Some(self.workspace.clone()),
                 image_preview,
@@ -2240,6 +2257,8 @@ fn mention_to_content_block(
                         ),
                     ),
                 ))
+            } else if let MentionUri::ResponseSelection { .. } = uri {
+                response_quote::block_quote_content(content)
             } else {
                 acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
                     uri.name(),

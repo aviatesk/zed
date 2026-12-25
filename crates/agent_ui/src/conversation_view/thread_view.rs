@@ -9547,6 +9547,9 @@ impl ThreadView {
                         .and_then(|markdown| markdown.context_menu_selected_text().cloned());
                     let selected_markdown = markdown
                         .and_then(|markdown| markdown.context_menu_selected_markdown().cloned());
+                    let quote = selected_markdown
+                        .clone()
+                        .filter(|quote| this.can_insert_response_quote(quote, cx));
 
                     let copy_this_agent_response =
                         ContextMenuEntry::new("Copy This Agent Response").handler({
@@ -9620,6 +9623,17 @@ impl ThreadView {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         selected_markdown.to_string(),
                                     ));
+                                },
+                            )
+                        })
+                        .when_some(quote, |menu, quote| {
+                            menu.entry(
+                                "Add to Agent Thread",
+                                Some(zed_actions::agent::AddSelectionToThread.boxed_clone()),
+                                move |window, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.insert_response_quote(&quote, window, cx)
+                                    });
                                 },
                             )
                         })
@@ -14871,6 +14885,7 @@ impl Render for ThreadView {
                 this.prompt_outline_menu_handle.toggle(window, cx);
             }))
             .on_action(cx.listener(Self::toggle_search))
+            .on_action(cx.listener(Self::quote_focused_response))
             .on_action(cx.listener(|this, _: &ToggleFastMode, window, cx| {
                 this.toggle_fast_mode(window, cx);
             }))
@@ -15323,6 +15338,7 @@ pub(crate) fn open_link(
             }
             MentionUri::Diagnostics { .. } => {}
             MentionUri::TerminalSelection { .. } => {}
+            MentionUri::ResponseSelection { .. } => {}
             MentionUri::GitDiff { .. } => {}
             MentionUri::MergeConflict { .. } => {}
             MentionUri::Rule { name, .. } => {

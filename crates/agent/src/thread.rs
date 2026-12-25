@@ -472,6 +472,15 @@ impl UserMessage {
                             )
                             .ok();
                         }
+                        MentionUri::ResponseSelection { .. } => {
+                            write!(
+                                &mut selection_context,
+                                "\n<response_quote ref=\"{}\">\n{}\n</response_quote>\n",
+                                uri.to_uri(),
+                                content
+                            )
+                            .ok();
+                        }
                         MentionUri::GitDiff { base_ref } => {
                             write!(
                                 &mut diffs_context,

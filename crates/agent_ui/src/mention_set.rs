@@ -62,6 +62,9 @@ pub struct MentionSet {
     project: WeakEntity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     mentions: HashMap<CreaseId, (MentionUri, MentionTask)>,
+    /// Quotes whose link was deleted. Undoing or redoing can bring the link
+    /// back, but not the quoted text, which only exists in the mention.
+    removed_quotes: HashMap<CreaseId, (MentionUri, MentionTask)>,
     crease_entities: HashMap<CreaseId, Entity<LoadingContext>>,
 }
 
@@ -71,6 +74,7 @@ impl MentionSet {
             project,
             thread_store,
             mentions: HashMap::default(),
+            removed_quotes: HashMap::default(),
             crease_entities: HashMap::default(),
         }
     }
@@ -105,8 +109,13 @@ impl MentionSet {
     pub fn remove_invalid(&mut self, snapshot: &EditorSnapshot) {
         for (crease_id, crease) in snapshot.crease_snapshot.creases() {
             if !crease.range().start.is_valid(snapshot.buffer_snapshot()) {
-                self.mentions.remove(&crease_id);
+                let removed = self.mentions.remove(&crease_id);
+                if let Some(quote @ (MentionUri::ResponseSelection { .. }, _)) = removed {
+                    self.removed_quotes.insert(crease_id, quote);
+                }
                 self.crease_entities.remove(&crease_id);
+            } else if let Some(quote) = self.removed_quotes.remove(&crease_id) {
+                self.mentions.insert(crease_id, quote);
             }
         }
     }
@@ -169,6 +178,7 @@ impl MentionSet {
             ))),
             MentionUri::PastedImage { .. }
             | MentionUri::TerminalSelection { .. }
+            | MentionUri::ResponseSelection { .. }
             | MentionUri::MergeConflict { .. }
             | MentionUri::Rule { .. } => {
                 Task::ready(Err(anyhow!("Unsupported mention URI type for paste")))
@@ -216,6 +226,7 @@ impl MentionSet {
 
     pub fn clear(&mut self) -> impl Iterator<Item = (CreaseId, (MentionUri, MentionTask))> {
         self.crease_entities.clear();
+        self.removed_quotes.clear();
         self.mentions.drain()
     }
 
@@ -224,6 +235,10 @@ impl MentionSet {
             compute_disambiguated_labels(self.mentions.iter().map(|(id, (uri, _))| (*id, uri)));
 
         for (crease_id, new_label) in labels {
+            // These are labeled with an excerpt of the quote, which the URI lacks.
+            if let Some((MentionUri::ResponseSelection { .. }, _)) = self.mentions.get(&crease_id) {
+                continue;
+            }
             if let Some(entity) = self.crease_entities.get(&crease_id) {
                 entity.update(cx, |loading_ctx, cx| {
                     if loading_ctx.label != new_label {
@@ -233,6 +248,14 @@ impl MentionSet {
                 });
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn displayed_labels(&self, cx: &App) -> Vec<SharedString> {
+        self.crease_entities
+            .values()
+            .map(|entity| entity.read(cx).label.clone())
+            .collect()
     }
 
     pub fn confirm_mention_completion(
@@ -345,6 +368,10 @@ impl MentionSet {
             MentionUri::TerminalSelection { .. } => {
                 debug_panic!("unexpected terminal URI");
                 Task::ready(Err(anyhow!("unexpected terminal URI")))
+            }
+            MentionUri::ResponseSelection { .. } => {
+                debug_panic!("unexpected response selection URI");
+                Task::ready(Err(anyhow!("unexpected response selection URI")))
             }
             MentionUri::GitDiff { base_ref } => {
                 self.confirm_mention_for_git_diff(base_ref.into(), cx)

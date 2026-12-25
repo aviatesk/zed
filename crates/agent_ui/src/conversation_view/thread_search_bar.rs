@@ -975,7 +975,7 @@ fn nav_button(
         .tooltip(move |_window, cx| Tooltip::for_action_in(tooltip, action, &focus_handle, cx))
 }
 
-fn collect_markdowns(
+pub(super) fn collect_markdowns(
     entry_ix: usize,
     entry: &AgentThreadEntry,
     entry_view_state: &EntryViewState,

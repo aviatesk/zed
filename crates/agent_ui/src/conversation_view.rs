@@ -110,6 +110,7 @@ pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis
 pub(crate) mod elicitation;
 mod message_queue;
 mod prompt_outline;
+pub(crate) mod response_quote;
 mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
@@ -10779,7 +10780,7 @@ pub(crate) mod tests {
         );
     }
 
-    async fn setup_conversation_view(
+    pub(crate) async fn setup_conversation_view(
         agent: impl AgentServer + 'static,
         cx: &mut TestAppContext,
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
@@ -11262,7 +11263,7 @@ pub(crate) mod tests {
         add_to_workspace_with_size(conversation_view, false, cx);
     }
 
-    fn add_to_workspace_with_size(
+    pub(crate) fn add_to_workspace_with_size(
         conversation_view: Entity<ConversationView>,
         fill_space: bool,
         cx: &mut VisualTestContext,
@@ -12290,7 +12291,7 @@ pub(crate) mod tests {
         });
     }
 
-    fn active_thread(
+    pub(crate) fn active_thread(
         conversation_view: &Entity<ConversationView>,
         cx: &TestAppContext,
     ) -> Entity<ThreadView> {
@@ -12310,7 +12311,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn message_editor(
+    pub(crate) fn message_editor(
         conversation_view: &Entity<ConversationView>,
         cx: &TestAppContext,
     ) -> Entity<MessageEditor> {
